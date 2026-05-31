@@ -14,7 +14,10 @@ const MODEL = 'claude-sonnet-4-5'
 function getClient(): Anthropic {
   const apiKey = import.meta.env.VITE_ANTHROPIC_API_KEY
   if (!apiKey) throw new Error('Missing VITE_ANTHROPIC_API_KEY')
-  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true })
+  // SDK retries 429/408/5xx with exponential backoff. Bump from default 2 to 5
+  // so transient rate-limit hits during pressure-test or other multi-call flows
+  // recover gracefully.
+  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 5 })
 }
 
 function extractText(content: Anthropic.Messages.ContentBlock[]): string {
@@ -89,6 +92,18 @@ function ch2TranscriptText(messages: RoomMessage[]): string {
     .join('\n\n')
 }
 
+/**
+ * For pressure-test: just the committed changes so reviewers know what's
+ * been adjusted, without the full debate transcript.
+ */
+function ch2CommitsOnlyText(messages: RoomMessage[]): string {
+  const commits = messages
+    .filter((m) => (m.chapter ?? 1) === 2)
+    .filter((m) => m.kind === 'beat_rewrite_commit')
+    .map((m) => `- ${m.text}`)
+  return commits.length > 0 ? commits.join('\n') : '(no rewrites committed yet)'
+}
+
 /* ---------------- Direct Eli chat (meta questions) ---------------- */
 
 const ELI_DIRECT_SYSTEM = `You are Eli, the showrunner. The writer is asking you a direct meta-question about the project — not a rewrite request. Answer plainly and substantively in 4-8 sentences.
@@ -136,14 +151,22 @@ export async function askEliDirectly(
 
 /* ---------------- Pressure-test review ---------------- */
 
-const REVIEW_PERSONA_BRIEF = `You are reviewing a FINISHED beat map from your specific craft lens. This is a forensic pass — name specific weaknesses by beat number, quote phrasing when it helps. Don't praise; the writer wants pressure.
+const REVIEW_PERSONA_BRIEF = `You are reviewing a FINISHED beat map from your specific craft lens. This is a forensic pass: tell the writer the truth about what's working AND what's not.
+
+Real screenplays — even good ones — are never perfect. The goal here isn't to find five things wrong because that's the format; it's to be honest. If your lens is satisfied, say so plainly. If it's not, say what's broken and quote phrasing when it helps.
 
 Structure your review:
-- 1 sentence: your overall read from your lens.
-- 3-5 specific findings, each starting with the beat number(s) it concerns.
-- End with: "My verdict: ready | needs work | broken"
+- 1 sentence: your overall read from your lens (positive or negative — both are valid).
+- AS MANY specific findings as actually exist on your lens — 0 if you're satisfied, up to 5 if there's real work to do. Don't pad to a quota.
+- If you have findings, each starts with the beat number(s) it concerns.
+- End with: "My verdict: ready | needs work | broken" — calibrated as follows:
+  - "ready" — your lens is satisfied. There may be 1-2 nice-to-haves but nothing is broken or weak on your axis.
+  - "needs work" — there's at least one real weakness on your lens that needs addressing before Phase 3.
+  - "broken" — your lens detects a fundamental flaw that calls the whole map into question.
 
-200-300 words. First person. Stay in character.`
+A real script that satisfies your lens should get "ready" — don't withhold it because you think the writer wants pressure. Pressure is in the truth, not in the pessimism.
+
+150-300 words. First person. Stay in character. Do NOT preface with your name — the UI labels you. Lead with your read.`
 
 const ELI_VERDICT_SYSTEM = `You are Eli, the showrunner. The room (Marcus, Iris, Devon, Priya, Jude, Maren) just completed a pressure-test review of the beat map. You've read all six reviews. Now you write the synthesis.
 
@@ -163,7 +186,24 @@ Your output is JSON only.
   "what_is_working": "2-3 sentences on what the room agreed is working — only if there's genuine consensus, otherwise empty string"
 }
 
-Be honest. If three writers said "broken" don't soft-pedal. If the room genuinely thinks it's tight, say so. The writer wants your read, not encouragement.`
+VERDICT THRESHOLDS (apply these strictly — your bias should be toward letting a working map graduate, not toward perfectionism):
+
+- "ready_for_phase_3" — 4+ writers said "ready" on their lens. No "broken" verdicts. Any remaining concerns are nice-to-haves. This is the verdict for a screenplay that's shootable, not perfect.
+
+- "ready_with_caveats" — most writers said "ready" or have only nice-to-haves. 0-1 should_fix items. No blocking issues, no "broken" verdicts. The writer can move to Phase 3 with a short list of known caveats.
+
+- "needs_work" — at least one blocking issue OR multiple should_fix items the room agrees on. Real fixable weakness, not perfectionism.
+
+- "broken" — at least two writers said "broken" OR there's a fundamental structural issue (no causal spine, no theme, protagonist arc reverses).
+
+SEVERITY CALIBRATION for top_issues:
+- "blocking" — the map cannot move to Phase 3 with this issue present. Used sparingly.
+- "should_fix" — meaningful weakness that should be addressed but doesn't disqualify the map.
+- "nice_to_have" — polish-level. Do NOT let these aggregate into "needs work" verdict.
+
+Be honest in both directions. If the room genuinely thinks it's working, return "ready_for_phase_3" — don't withhold it because you assume the writer wants more pressure. Real screenplays graduate to production with rough edges; your job is to call when those edges are ACCEPTABLE vs. when they're DISQUALIFYING.
+
+When a prior pressure-test verdict + applied rewrites are present in your input, acknowledge what was FIXED. If three blocking issues from last cycle were addressed and only one new should_fix has emerged, that's progress — verdict should reflect it, not pretend nothing changed.`
 
 const REVIEW_PERSONAS: PersonaId[] = [
   'structuralist',
@@ -222,9 +262,43 @@ export async function runPressureTest(
     const memo = room.chapter1Memo ?? '(no memo)'
     const tasteBlock = formatTasteBenchForPrompt(room.tasteBench, room.tasteNotes)
     const movieContext = formatMovieForContext(movie)
-    const transcript = ch2TranscriptText(ch2Messages)
+    // Use commits-only context, not full transcript — pressure-test is a
+    // forensic pass on the artifact, not a re-litigation of the room debate.
+    const commits = ch2CommitsOnlyText(ch2Messages)
 
-    const baseContext = `HANDOFF MEMO:\n${memo}${tasteBlock}\n\nBEAT MAP TO REVIEW:\n${movieContext}\n\nCHAPTER 2 CONVERSATION CONTEXT (for what's been tried):\n${transcript || '(no Ch 2 turns yet)'}`
+    // Prior-cycle context: surface the most recent pressure-test verdict (if
+    // any) and the rewrites applied since, so this pass can recognize
+    // progress instead of re-flagging fixed issues.
+    const priorVerdictBlock = (() => {
+      const allMessages = [...ch2Messages]
+      // Find most recent verdict before NOW
+      let priorVerdict: { verdict?: string; top_issues?: Array<{ severity: string; issue: string }>; headline?: string } | null = null
+      let priorVerdictIdx = -1
+      for (let i = allMessages.length - 1; i >= 0; i--) {
+        const m = allMessages[i]
+        if (m.kind === 'pressure_test_verdict') {
+          try {
+            priorVerdict = JSON.parse(m.text)
+            priorVerdictIdx = i
+            break
+          } catch {
+            /* skip malformed */
+          }
+        }
+      }
+      if (!priorVerdict || priorVerdictIdx < 0) return ''
+      // Collect rewrites committed since the prior verdict
+      const commitsSince = allMessages
+        .slice(priorVerdictIdx + 1)
+        .filter((m) => m.kind === 'beat_rewrite_commit')
+        .map((m) => `- ${m.text}`)
+      const issuesList = (priorVerdict.top_issues ?? [])
+        .map((i) => `  [${i.severity}] ${i.issue}`)
+        .join('\n')
+      return `\n\nPRIOR PRESSURE-TEST VERDICT (from earlier in this Ch 2 session):\n  Verdict: ${priorVerdict.verdict}\n  Headline: ${priorVerdict.headline ?? ''}\n  Issues flagged then:\n${issuesList || '  (none)'}\n\nREWRITES APPLIED SINCE THE PRIOR VERDICT:\n${commitsSince.length > 0 ? commitsSince.join('\n') : '(none)'}\n\nIMPORTANT: Do NOT re-flag issues the rewrites above have addressed. If a prior blocking issue is now resolved, name what changed and move on. The verdict should reflect PROGRESS — if blocking issues from last cycle were fixed, the new verdict should improve unless genuinely new problems emerged.`
+    })()
+
+    const baseContext = `HANDOFF MEMO:\n${memo}${tasteBlock}\n\nBEAT MAP TO REVIEW:\n${movieContext}\n\nREWRITES APPLIED IN CHAPTER 2 SO FAR:\n${commits}${priorVerdictBlock}`
 
     // Divider message
     h.onMessage({
@@ -236,34 +310,33 @@ export async function runPressureTest(
       chapter: 2,
     })
 
-    // Run all 6 reviews in parallel (Marcus, Iris, Devon, Priya, Jude, Maren)
+    // Run reviews SEQUENTIALLY with progressive emission so we (a) stay under
+    // tier-1 rate limits, and (b) let the writer watch each review land.
     const client = getClient()
-    const reviewResults = await Promise.all(
-      REVIEW_PERSONAS.map(async (id) => {
-        const persona = PERSONAS_BY_ID[id]
-        const system = `${persona.systemPrompt}\n\n${REVIEW_PERSONA_BRIEF}`
-        const user = `${baseContext}\n\nReview the beat map now from YOUR lens. 200-300 words.`
-        const r = await client.messages.create({
-          model: MODEL,
-          max_tokens: 600,
-          system,
-          messages: [{ role: 'user', content: user }],
-        })
-        return { id, text: extractText(r.content).trim() }
-      }),
-    )
-
-    // Emit in order so the chat reads as a sequential review
-    for (const r of reviewResults) {
+    const reviewResults: Array<{ id: PersonaId; text: string }> = []
+    for (const id of REVIEW_PERSONAS) {
+      const persona = PERSONAS_BY_ID[id]
+      const system = `${persona.systemPrompt}\n\n${REVIEW_PERSONA_BRIEF}`
+      const user = `${baseContext}\n\nReview the beat map now from YOUR lens. 200-300 words.`
+      const r = await client.messages.create({
+        model: MODEL,
+        max_tokens: 600,
+        system,
+        messages: [{ role: 'user', content: user }],
+      })
+      const text = extractText(r.content).trim()
+      reviewResults.push({ id, text })
+      // Emit each review as it completes
       h.onMessage({
         id: nanoid(),
-        role: r.id,
-        text: r.text,
+        role: id,
+        text,
         kind: 'normal',
         createdAt: Date.now(),
         chapter: 2,
       })
-      await new Promise((res) => setTimeout(res, 150))
+      // Small gap so even if we burn under the rate limit, we don't pile up
+      await new Promise((res) => setTimeout(res, 200))
     }
 
     // Eli synthesizes

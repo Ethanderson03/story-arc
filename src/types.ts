@@ -103,6 +103,8 @@ export type RoomMessageKind =
   | 'beat_rewrite_commit'
   | 'pressure_test_divider'
   | 'pressure_test_verdict'
+  | 'overhaul_divider'
+  | 'overhaul_summary'
 
 export interface RoomMessage {
   id: string
@@ -118,6 +120,17 @@ export interface RoomMessage {
   chapter?: 1 | 2 | 3
   /** For Ch 2 messages, which beat(s) the conversation is scoped to */
   beatScope?: string[]
+  /** For Ch 2 closing Eli messages, the rewrite proposals attached to this message. Persists with the chat so refresh doesn't lose them. */
+  proposals?: BeatRewriteProposal[]
+  /** For per-issue overhaul cache messages: stable identity of the diagnosed issue, used to skip already-completed issues when resuming an interrupted overhaul. */
+  overhaulIssueKey?: string
+}
+
+export type RewriteFeedbackReaction = 'keep' | 'discard'
+
+export interface RewriteFeedback {
+  reaction?: RewriteFeedbackReaction
+  note?: string
 }
 
 export type DirectionReaction = 'keep' | 'discard'
@@ -245,6 +258,10 @@ export interface WritersRoomSession {
   chapter1Memo?: string
   /** Beat map being refined in Chapter 2 (movie id) */
   chapter2MovieId?: string
+  /** Proposal IDs the writer has applied via Ch 2. Persists so refresh doesn't reset the "Applied ✓" state. */
+  ch2AppliedProposalIds?: string[]
+  /** Per-proposal feedback (keep/discard + notes) for the latest proposal cluster. Keyed by proposal id. */
+  ch2ProposalFeedback?: Record<string, RewriteFeedback>
   createdAt: number
 }
 

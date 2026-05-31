@@ -27,6 +27,7 @@ import { DirectionCard } from './DirectionCard'
 import { PERSONAS, PERSONAS_BY_ID, type PersonaId } from '../personas'
 import { SKELETONS, SKELETONS_BY_ID } from '../skeletons'
 import type {
+  BeatRewriteProposal,
   DevelopmentSession,
   PlotDirection,
   RoomMessage,
@@ -134,24 +135,89 @@ export function WritersRoomView() {
 
   if (!room) return null
 
-  // Find the most-recent message that has attached proposals — only that
-  // cluster gets the "Send back" panel (older clusters are history)
+  // Find the most-recent message that should host the proposal cluster
+  // (= where cards render + the Send-back panel attaches).
+  // Priority: overhaul_summary > any non-overhaul-cache message with proposals.
+  // Per-issue overhaul cache messages (overhaulIssueKey set) do NOT host the
+  // cluster — their proposals are aggregated onto the summary instead.
   const latestProposalMsgId = inChapter2
-    ? mergedMessages
-        .slice()
-        .reverse()
-        .find((m) => ch2.proposalsByMsgId[m.id])?.id ?? null
+    ? (() => {
+        for (let i = mergedMessages.length - 1; i >= 0; i--) {
+          const mm = mergedMessages[i]
+          if (mm.kind === 'overhaul_summary') return mm.id
+        }
+        for (let i = mergedMessages.length - 1; i >= 0; i--) {
+          const mm = mergedMessages[i]
+          if (mm.overhaulIssueKey) continue
+          if (ch2.proposalsByMsgId[mm.id]) return mm.id
+        }
+        return null
+      })()
     : null
 
   const renderMessageItem = (m: RoomMessage) => {
-    const proposals = inChapter2 ? ch2.proposalsByMsgId[m.id] : undefined
     const isLatestCluster = m.id === latestProposalMsgId
+    const isOverhaulCacheMsg = Boolean(m.overhaulIssueKey)
+
+    // For overhaul_summary: aggregate proposals from per-issue cache messages
+    // in the session (since the summary itself no longer carries them).
+    let summaryProposals: BeatRewriteProposal[] | undefined
+    if (inChapter2 && m.kind === 'overhaul_summary') {
+      const summaryIdx = mergedMessages.findIndex((mm) => mm.id === m.id)
+      let sessionStart = -1
+      for (let i = summaryIdx - 1; i >= 0; i--) {
+        const mm = mergedMessages[i]
+        if (
+          mm.kind === 'overhaul_divider' &&
+          mm.text?.startsWith('Overhaul —')
+        ) {
+          sessionStart = i
+          break
+        }
+      }
+      if (sessionStart >= 0) {
+        const session = mergedMessages.slice(sessionStart, summaryIdx)
+        summaryProposals = session.flatMap((mm) => mm.proposals ?? [])
+      }
+    }
+
+    // Decide which proposals (if any) render as cards under THIS message:
+    //   - overhaul_summary  → all aggregated session proposals
+    //   - overhaul cache msg → none (we don't want the cards scattered
+    //     through the debate; they're consolidated under the summary)
+    //   - everything else → its own attached proposals (regular Ch 2 flow)
+    let proposalsToRender: BeatRewriteProposal[] | undefined
+    if (m.kind === 'overhaul_summary') {
+      proposalsToRender = summaryProposals
+    } else if (!isOverhaulCacheMsg) {
+      proposalsToRender = inChapter2 ? ch2.proposalsByMsgId[m.id] : undefined
+    }
+
+    const unappliedCount =
+      m.kind === 'overhaul_summary' && summaryProposals
+        ? summaryProposals.filter((p) => !ch2.appliedProposals.has(p.id)).length
+        : undefined
+    const totalProposalCount =
+      m.kind === 'overhaul_summary' ? summaryProposals?.length ?? 0 : undefined
+    const onApproveAll =
+      m.kind === 'overhaul_summary' &&
+      summaryProposals &&
+      summaryProposals.length > 0
+        ? () => ch2.applyManyProposals(summaryProposals!)
+        : undefined
     return (
       <div key={m.id}>
-        <RoomMessageBubble message={m} />
-        {proposals && proposals.length > 0 && ch2Movie && (
+        <RoomMessageBubble
+          message={m}
+          onRunOverhaul={inChapter2 ? ch2.overhaul : undefined}
+          overhaulRunning={ch2.running}
+          onApproveAllOverhaul={onApproveAll}
+          unappliedCount={unappliedCount}
+          totalProposalCount={totalProposalCount}
+        />
+        {proposalsToRender && proposalsToRender.length > 0 && ch2Movie && (
           <div className="space-y-2 mb-4 ml-10">
-            {proposals.map((p) => (
+            {proposalsToRender.map((p) => (
               <RewriteCard
                 key={p.id}
                 proposal={p}
@@ -164,12 +230,11 @@ export function WritersRoomView() {
             ))}
             {isLatestCluster && (
               <RewriteSendBackPanel
-                proposals={proposals}
+                proposals={proposalsToRender}
                 feedbackByProposal={ch2.feedbackByProposal}
                 onSend={(composed) => {
-                  // Collect all beatIds referenced across all proposals (new patches[] + legacy beatId)
                   const beatIds = new Set<string>()
-                  proposals.forEach((p) => {
+                  proposalsToRender!.forEach((p) => {
                     if (p.beatId) beatIds.add(p.beatId)
                     p.patches?.forEach((pp) => beatIds.add(pp.beatId))
                   })

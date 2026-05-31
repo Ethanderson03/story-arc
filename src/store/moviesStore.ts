@@ -10,6 +10,7 @@ import type {
   DevelopmentStatus,
   Movie,
   PlotDirection,
+  RewriteFeedback,
   RoomMessage,
   RoomStatus,
   SkeletonRecommendation,
@@ -110,6 +111,12 @@ interface MoviesState {
     afterBeatId: string | null,
     content: Partial<Beat>,
   ) => string
+  markCh2ProposalApplied: (roomId: string, proposalId: string) => void
+  setCh2ProposalFeedback: (
+    roomId: string,
+    proposalId: string,
+    feedback: RewriteFeedback,
+  ) => void
   updateRoomDirection: (
     roomId: string,
     directionId: string,
@@ -486,6 +493,26 @@ export const useMoviesStore = create<MoviesState>()(
             edges: m.edges.map((e) =>
               e.fromId === fromBeatId ? { ...e, connector } : e,
             ),
+          })),
+        })),
+
+      markCh2ProposalApplied: (roomId, proposalId) =>
+        set((s) => ({
+          rooms: withRoom(s.rooms, roomId, (r) => {
+            const existing = r.ch2AppliedProposalIds ?? []
+            if (existing.includes(proposalId)) return r
+            return { ...r, ch2AppliedProposalIds: [...existing, proposalId] }
+          }),
+        })),
+
+      setCh2ProposalFeedback: (roomId, proposalId, feedback) =>
+        set((s) => ({
+          rooms: withRoom(s.rooms, roomId, (r) => ({
+            ...r,
+            ch2ProposalFeedback: {
+              ...(r.ch2ProposalFeedback ?? {}),
+              [proposalId]: feedback,
+            },
           })),
         })),
 

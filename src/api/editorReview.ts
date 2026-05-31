@@ -6,7 +6,7 @@ const MODEL = 'claude-sonnet-4-5'
 function getClient(): Anthropic {
   const apiKey = import.meta.env.VITE_ANTHROPIC_API_KEY
   if (!apiKey) throw new Error('Missing VITE_ANTHROPIC_API_KEY')
-  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true })
+  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 5 })
 }
 
 function extractText(content: Anthropic.Messages.ContentBlock[]): string {

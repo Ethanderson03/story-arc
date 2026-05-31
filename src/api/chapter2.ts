@@ -20,7 +20,7 @@ const MODEL = 'claude-sonnet-4-5'
 function getClient(): Anthropic {
   const apiKey = import.meta.env.VITE_ANTHROPIC_API_KEY
   if (!apiKey) throw new Error('Missing VITE_ANTHROPIC_API_KEY')
-  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true })
+  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 5 })
 }
 
 function extractText(content: Anthropic.Messages.ContentBlock[]): string {
@@ -222,6 +222,8 @@ const CH2_REWRITE_COMPILER_SYSTEM = `You are Eli. The writers just weighed in on
 Each proposal is a DIFFERENT angle on the same problem — not three variants of the same rewrite. A proposal can touch one or many beats atomically and can also make STRUCTURAL changes (insert, delete, reorder, introduce characters). Use the smallest set of changes that delivers the angle. Don't restructure for the sake of it.
 
 How many proposals: 2-4 when the room raised genuinely distinct angles. 1 if there's only one strong move. Up to 5 if the room raised more. Be honest.
+
+If the room's debate was DIAGNOSTIC rather than directive (writer asked "is X working?" or "what's the weakest beat?"), or if the room concluded the beat map already serves the writer's intent on this question, return an EMPTY proposals array. Don't fabricate options just to fill a quota. Returning [] is a valid answer when no concrete rewrite is on the table.
 
 Available change types per proposal:
 
@@ -529,6 +531,7 @@ export async function runChapter2Turn(
     const compileText = extractText(compileRaw.content)
     const compiled = parseJsonLoose<{ proposals: RawProposal[] }>(compileText)
 
+    const rawProposalsCount = compiled.proposals?.length ?? 0
     const proposals: BeatRewriteProposal[] = []
     for (const p of compiled.proposals ?? []) {
       const rawPatches: RawPatch[] = Array.isArray(p.patches)
@@ -627,17 +630,38 @@ export async function runChapter2Turn(
       }
     }
 
-    // Emit a closing Eli message
-    h.onMessage(
-      makeMsg(
-        'showrunner',
-        `${proposals.length} rewrite${proposals.length === 1 ? '' : 's'} for you — pick one to apply.`,
-        'normal',
-        undefined,
-        beatScope,
-      ),
+    // Diagnostic: if the compiler returned proposals but all were filtered
+    // (invalid beat ids, empty patch fields, etc.), surface that for debugging.
+    if (rawProposalsCount > 0 && proposals.length === 0) {
+      console.warn(
+        `[Ch 2] Compiler returned ${rawProposalsCount} proposals but none survived validation (likely invalid beat_ids or empty patches). Raw output:`,
+        compiled.proposals,
+      )
+    }
+
+    // Emit a closing Eli message — attach proposals to the message itself
+    // so they persist across refresh (along with the rest of the chat).
+    let closingText: string
+    if (proposals.length > 0) {
+      closingText = `${proposals.length} rewrite${proposals.length === 1 ? '' : 's'} for you — pick one to apply.`
+    } else if (rawProposalsCount > 0) {
+      // Compiler tried, but proposals were unparseable / didn't target real beats
+      closingText = `The room circled it but couldn't land a concrete rewrite this round — proposals didn't ground in specific beats. Try rephrasing the change you want, or pin a beat in the right rail and ask again.`
+    } else {
+      // Compiler returned empty array deliberately
+      closingText = `No rewrites this round — the room debated but didn't converge on a concrete change to propose. If you wanted a meta read instead, try "Ask Eli" (toggle on the input). If you wanted a fix, try rephrasing as a specific change ("tighten beat 7", "Diane should arrive earlier") or pin a beat in the right rail.`
+    }
+
+    const closing = makeMsg(
+      'showrunner',
+      closingText,
+      'normal',
+      undefined,
+      beatScope,
     )
-    h.onProposals(proposals)
+    closing.proposals = proposals
+    h.onMessage(closing)
+    h.onProposals(proposals) // kept for any callers still listening
     h.onStatus?.('done')
   } catch (e) {
     const msg = (e as Error).message
