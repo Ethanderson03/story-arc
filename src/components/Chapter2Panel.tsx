@@ -6,12 +6,18 @@ import {
 } from '../store/moviesStore'
 import { runChapter2Turn } from '../api/chapter2'
 import { askEliDirectly, runPressureTest } from '../api/showrunnerChat'
+import {
+  runOverhaul,
+  type OverhaulIssue,
+  type OverhaulNotes,
+} from '../api/overhaul'
 import { PERSONAS_BY_ID, type PersonaId } from '../personas'
 import type {
   Beat,
   BeatPatch,
   BeatRewriteProposal,
   Movie,
+  RewriteFeedback as RewriteFeedbackType,
   RoomMessage,
 } from '../types'
 import { VALUE_CHARGE_COLORS } from '../types'
@@ -229,10 +235,8 @@ export function Chapter2Input({
   )
 }
 
-export interface RewriteFeedback {
-  reaction?: 'keep' | 'discard'
-  note?: string
-}
+/** Re-exported here so existing imports keep working. */
+export type RewriteFeedback = RewriteFeedbackType
 
 export function RewriteCard({
   proposal,
@@ -725,20 +729,37 @@ export function useChapter2Controller(movie: Movie) {
   const addBeatWithContent = useMoviesStore((s) => s.addBeatWithContent)
   const reorderBeats = useMoviesStore((s) => s.reorderBeats)
   const addCharacter = useMoviesStore((s) => s.addCharacter)
+  const markCh2ProposalApplied = useMoviesStore(
+    (s) => s.markCh2ProposalApplied,
+  )
+  const setCh2ProposalFeedback = useMoviesStore(
+    (s) => s.setCh2ProposalFeedback,
+  )
   const [scopeIds, setScopeIds] = useState<string[]>([])
   const [running, setRunning] = useState(false)
-  const [proposalsByMsgId, setProposalsByMsgId] = useState<
-    Record<string, BeatRewriteProposal[]>
-  >({})
-  const [appliedProposals, setAppliedProposals] = useState<Set<string>>(
-    new Set(),
-  )
-  const [feedbackByProposal, setFeedbackByProposal] = useState<
-    Record<string, RewriteFeedback>
-  >({})
 
-  const setProposalFeedback = (proposalId: string, f: RewriteFeedback) =>
-    setFeedbackByProposal((prev) => ({ ...prev, [proposalId]: f }))
+  // Derive these from the persisted room state — survives refresh
+  const proposalsByMsgId = useMemo<Record<string, BeatRewriteProposal[]>>(() => {
+    if (!room) return {}
+    const map: Record<string, BeatRewriteProposal[]> = {}
+    for (const m of room.messages) {
+      if (m.proposals && m.proposals.length > 0) {
+        map[m.id] = m.proposals
+      }
+    }
+    return map
+  }, [room?.messages])
+
+  const appliedProposals = useMemo<Set<string>>(() => {
+    return new Set(room?.ch2AppliedProposalIds ?? [])
+  }, [room?.ch2AppliedProposalIds])
+
+  const feedbackByProposal = room?.ch2ProposalFeedback ?? {}
+
+  const setProposalFeedback = (proposalId: string, f: RewriteFeedback) => {
+    if (!room) return
+    setCh2ProposalFeedback(room.id, proposalId, f)
+  }
 
   const ch2Messages = (room?.messages ?? []).filter(
     (m) => (m.chapter ?? 1) === 2,
@@ -766,8 +787,6 @@ export function useChapter2Controller(movie: Movie) {
     }
     appendMessage(room.id, userMsg)
 
-    let closingMsgId: string | null = null
-
     await runChapter2Turn(
       room,
       movie,
@@ -776,18 +795,12 @@ export function useChapter2Controller(movie: Movie) {
       [...ch2Messages, userMsg],
       {
         onMessage: (m) => {
+          // Proposals now ride along with the closing showrunner message
+          // (m.proposals), so they get persisted with the chat automatically.
           appendMessage(room.id, m)
-          if (m.role === 'showrunner') {
-            closingMsgId = m.id
-          }
         },
-        onProposals: (proposals) => {
-          if (closingMsgId) {
-            setProposalsByMsgId((prev) => ({
-              ...prev,
-              [closingMsgId!]: proposals,
-            }))
-          }
+        onProposals: () => {
+          // No-op now — proposals are attached to the message itself.
         },
         onError: (err) => {
           appendMessage(room.id, {
@@ -905,7 +918,7 @@ export function useChapter2Controller(movie: Movie) {
       )
     }
 
-    setAppliedProposals((prev) => new Set(prev).add(proposal.id))
+    markCh2ProposalApplied(room.id, proposal.id)
 
     appendMessage(room.id, {
       id: nanoid(),
@@ -965,6 +978,45 @@ export function useChapter2Controller(movie: Movie) {
     setRunning(false)
   }
 
+  const overhaul = async (
+    issues: OverhaulIssue[],
+    notes?: OverhaulNotes,
+  ) => {
+    if (!room) return
+    setRunning(true)
+    await runOverhaul(
+      room,
+      movie,
+      issues,
+      {
+        onMessage: (m) => appendMessage(room.id, m),
+        onError: (err) => {
+          appendMessage(room.id, {
+            id: nanoid(),
+            role: 'system',
+            text: `Overhaul error: ${err}`,
+            createdAt: Date.now(),
+            kind: 'normal',
+            chapter: 2,
+          })
+        },
+      },
+      notes,
+    )
+    setRunning(false)
+  }
+
+  /**
+   * Batch-approve every unapplied proposal in a given list (in order).
+   * Used by the overhaul summary's "Approve all" button.
+   */
+  const applyManyProposals = (proposals: BeatRewriteProposal[]) => {
+    for (const p of proposals) {
+      if (appliedProposals.has(p.id)) continue
+      applyProposal(p)
+    }
+  }
+
   return {
     scopeIds,
     toggleScope,
@@ -972,10 +1024,12 @@ export function useChapter2Controller(movie: Movie) {
     send,
     askEli,
     pressureTest,
+    overhaul,
     running,
     proposalsByMsgId,
     appliedProposals,
     applyProposal,
+    applyManyProposals,
     feedbackByProposal,
     setProposalFeedback,
   }

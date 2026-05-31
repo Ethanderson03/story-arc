@@ -37,7 +37,7 @@ function getClient(): Anthropic {
   if (!apiKey) {
     throw new Error('Missing VITE_ANTHROPIC_API_KEY')
   }
-  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true })
+  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 5 })
 }
 
 function extractText(content: Anthropic.Messages.ContentBlock[]): string {

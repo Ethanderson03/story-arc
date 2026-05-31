@@ -83,7 +83,7 @@ function getClient(): Anthropic {
       'Missing VITE_ANTHROPIC_API_KEY. Copy .env.example to .env and add your key.',
     )
   }
-  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true })
+  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 5 })
 }
 
 function extractJson(text: string): string {
